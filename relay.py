@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Telegram <-> Notion relay. Disabled until explicitly configured and reviewed."""
+import argparse
 import hashlib
 import json
 import os
@@ -67,7 +68,8 @@ class Client:
     def tg(self, method, **params):
         response = req(
             "https://api.telegram.org/bot%s/%s" % (self.telegram_token, method),
-            data=params, safe=method == "getUpdates", operation="Telegram " + method,
+            data=params, safe=method in {"getUpdates", "getMe", "getWebhookInfo"},
+            operation="Telegram " + method,
         )
         if not isinstance(response, dict) or response.get("ok") is not True:
             raise RelayError("Telegram %s: API did not confirm success" % method)
@@ -284,6 +286,119 @@ def push(client, chat_id):
     return sent
 
 
+class ReadOnlyClient(Client):
+    """Diagnostics may read only identity, webhook metadata and the two schemas."""
+
+    def tg(self, method, **params):
+        if method not in {"getMe", "getWebhookInfo"} or params:
+            raise RelayError("Read-only check rejected a Telegram operation")
+        return super().tg(method)
+
+    def notion(self, path, data=None, method="POST"):
+        if (method != "GET" or data is not None
+                or path not in {"databases/" + IN_DB, "databases/" + OUT_DB}):
+            raise RelayError("Read-only check rejected a Notion operation")
+        return super().notion(path, method="GET")
+
+
+def check_error(error):
+    """Do not serialize arbitrary exception text or response bodies into CI logs."""
+    code = re.search(r"\bHTTP ([1-5]\d\d)\b", str(error)) if isinstance(error, RelayError) else None
+    result = {"ok": False, "error": "api_error" if isinstance(error, RelayError) else "invalid_response"}
+    if code:
+        result["http_status"] = int(code.group(1))
+    return result
+
+
+def check_schema(client, database_id, required_fields, required_options):
+    database = client.notion("databases/" + database_id, method="GET")
+    if (database.get("object") != "database"
+            or uuid.UUID(database.get("id", "")) != uuid.UUID(database_id)):
+        raise RelayError("Notion schema identity is not confirmed")
+    properties = database.get("properties", {})
+    if not isinstance(properties, dict):
+        raise RelayError("Notion schema properties are not available")
+    fields = {name: isinstance(properties.get(name), dict)
+              and properties[name].get("type") == kind
+              for name, kind in required_fields.items()}
+    status_kind = required_fields["Статус"]
+    status = properties.get("Статус", {})
+    options = status.get(status_kind, {}).get("options", []) if fields["Статус"] else []
+    actual_options = {x.get("name") for x in options if isinstance(x, dict)}
+    option_checks = {name: name in actual_options for name in required_options}
+    active = not database.get("archived", False) and not database.get("in_trash", False)
+    return {"ok": active and all(fields.values()) and all(option_checks.values()),
+            "schema_identity_confirmed": True, "active": active,
+            "required_field_types": fields, "required_status_options": option_checks,
+            "write_permission_verified": False, "workspace_capacity_verified": False}
+
+
+def check_main(env=None):
+    """Read-only preflight; RELAY_ENABLED has no effect on this diagnostic route."""
+    env = os.environ if env is None else env
+    report = {"mode": "read_only", "checked_at_utc": datetime.now(timezone.utc).isoformat(),
+              "production_ready": False, "messages_sent": 0, "notion_writes": 0,
+              "updates_polled_or_acknowledged": False, "webhook_changed": False,
+              "configuration": {
+                  "telegram_token_present": bool(env.get("TG_TOKEN")),
+                  "notion_token_present": bool(env.get("NOTION_TOKEN")),
+                  "chat_id_numeric": bool(re.fullmatch(r"-?[1-9]\d*", env.get("TG_CHAT_ID", "").strip())),
+              }, "checks": {}}
+    client = ReadOnlyClient(env.get("TG_TOKEN", ""), env.get("NOTION_TOKEN", ""))
+    checks = report["checks"]
+    if report["configuration"]["telegram_token_present"]:
+        try:
+            identity = client.tg("getMe")
+            if (not isinstance(identity, dict) or identity.get("is_bot") is not True
+                    or type(identity.get("id")) is not int or identity["id"] <= 0):
+                raise RelayError("Telegram identity is not confirmed")
+            checks["telegram_identity"] = {
+                "ok": True,
+                "bot_id_fingerprint": hashlib.sha256(str(identity["id"]).encode()).hexdigest()[:16],
+            }
+        except Exception as error:
+            checks["telegram_identity"] = check_error(error)
+        try:
+            webhook = client.tg("getWebhookInfo")
+            if not isinstance(webhook, dict) or not isinstance(webhook.get("url"), str):
+                raise RelayError("Telegram webhook metadata is not confirmed")
+            checks["telegram_webhook"] = {"ok": True, "webhook_present": bool(webhook["url"])}
+        except Exception as error:
+            checks["telegram_webhook"] = check_error(error)
+    else:
+        checks["telegram_identity"] = {"ok": False, "error": "missing_credential"}
+        checks["telegram_webhook"] = {"ok": False, "error": "missing_credential"}
+    schemas = (
+        ("notion_input_schema", IN_DB,
+         {"Название": "title", "Текст": "rich_text", "TG ID": "number", "Дата": "date", "Статус": "status"},
+         {"Not started"}),
+        ("notion_output_schema", OUT_DB, {"Текст": "rich_text", "Статус": "select"},
+         {"К отправке", "Отправлено", "Ошибка"}),
+    )
+    for label, database_id, fields, options in schemas:
+        if not report["configuration"]["notion_token_present"]:
+            checks[label] = {"ok": False, "error": "missing_credential"}
+            continue
+        try:
+            checks[label] = check_schema(client, database_id, fields, options)
+        except Exception as error:
+            checks[label] = check_error(error)
+    passed = all(check.get("ok") is True for check in checks.values())
+    webhook_present = checks["telegram_webhook"].get("webhook_present")
+    report["read_checks_passed"] = passed
+    report["polling_blocked_by_webhook"] = webhook_present if webhook_present is not None else "unknown"
+    report["unverified"] = ["single_consumer_and_sender", "target_chat_access", "delivery",
+                            "notion_write_permission", "notion_workspace_capacity"]
+    if not passed or not report["configuration"]["chat_id_numeric"]:
+        report["status"], exit_code = "read_checks_failed", 1
+    elif webhook_present:
+        report["status"], exit_code = "read_checks_passed_polling_blocked", 3
+    else:
+        report["status"], exit_code = "read_checks_passed", 0
+    print(json.dumps(report, ensure_ascii=False, sort_keys=True))
+    return exit_code
+
+
 def main(env=None):
     env = os.environ if env is None else env
     if env.get("RELAY_ENABLED", "").lower() != "true":
@@ -308,4 +423,7 @@ def main(env=None):
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check", action="store_true", help="Read-only Telegram identity/webhook and Notion schema preflight")
+    arguments = parser.parse_args()
+    sys.exit(check_main() if arguments.check else main())
