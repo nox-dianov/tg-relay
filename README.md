@@ -69,6 +69,35 @@ read. Outgoing text longer than 4,096 characters is blocked before sending and
 must be split deliberately. Existing Notion workspace limits still apply. The patch adds no dependencies
 or paid services and does not establish that the current workspace plan is sufficient.
 
+## Read-only connection check
+
+Run `python3 -B relay.py --check` with the existing credentials in the runner's
+environment. This route does not require `RELAY_ENABLED`; ordinary execution
+remains disabled without it. It calls only Telegram `getMe`/`getWebhookInfo` and
+retrieves the two existing Notion database schemas with GET. It never polls or
+acknowledges Telegram updates, sends messages, writes Notion records, or changes
+a webhook. A dedicated client rejects all other API methods on this route.
+
+The JSON result contains check booleans, bounded HTTP status diagnostics and a
+bot-ID fingerprint. It does not print tokens, the webhook URL, bot usernames,
+database titles or message bodies. Schema checks verify the property types and
+required status options used by this relay. API access alone does not establish
+Notion write permission or remaining workspace capacity.
+
+Exit 0 means these read checks passed. Exit 1 means a credential, configuration,
+schema or API check failed. Exit 3 means the reads passed but a webhook is already
+configured; leave that webhook intact and identify its owner before considering
+polling. All results retain `production_ready=false`: a read-only check does not
+prove target access, single-consumer ownership or message delivery.
+
+The separate `relay-check.yml` workflow runs offline tests before this check.
+It has read-only repository permissions, no schedule, and no production enable
+flag. Its push trigger is restricted to the reviewed repair branch and relevant
+files; `workflow_dispatch` permits a later explicit diagnostic run. Credentials
+are exposed only to the read-check step, not the tests. The production
+`relay.yml` workflow is unchanged. No uploaded artifacts or external logging
+service is configured.
+
 ## Offline verification
 
 Run from the repository root:
