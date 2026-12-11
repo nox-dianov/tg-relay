@@ -1,0 +1,35 @@
+name: relay-read-check
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - codex/relay-reliability-20261211-115l15
+    paths:
+      - relay.py
+      - tests/**
+      - .github/workflows/relay-check.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: relay-read-check
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # verified v4 tag
+        with:
+          persist-credentials: false
+      - name: Offline regression tests
+        run: python3 -B -m unittest discover -s tests -v
+      - name: Read-only account and schema checks
+        env:
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          NOTION_TOKEN: ${{ secrets.NOTION_TOKEN }}
+        run: python3 -B relay.py --check
