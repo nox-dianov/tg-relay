@@ -20,6 +20,7 @@ API_TIMEOUT = 10
 READ_ATTEMPTS = 3
 MAX_RETRY_WAIT = 5
 MAX_READ_PAGES = 10
+INCOMING_MODES = {"polling", "external_webhook"}
 
 
 class RelayError(RuntimeError):
@@ -179,7 +180,17 @@ def inbound_page(client, chat_id, message_id):
     return matches[0] if matches else (None, [])
 
 
+def webhook_present(client):
+    metadata = client.tg("getWebhookInfo")
+    if not isinstance(metadata, dict) or not isinstance(metadata.get("url"), str):
+        raise RelayError("Telegram webhook metadata is not confirmed")
+    return bool(metadata["url"])
+
+
 def pull(client, chat_id):
+    # Guard the operation itself, including direct callers outside main().
+    if webhook_present(client):
+        raise RelayError("Polling blocked by an existing webhook; webhook left unchanged")
     updates = client.tg("getUpdates", timeout=0)
     if not isinstance(updates, list):
         raise RelayError("Telegram getUpdates: missing update list")
@@ -336,6 +347,8 @@ def check_schema(client, database_id, required_fields, required_options):
 def check_main(env=None):
     """Read-only preflight; RELAY_ENABLED has no effect on this diagnostic route."""
     env = os.environ if env is None else env
+    incoming = env.get("RELAY_INCOMING_MODE", "polling").strip().lower()
+    mode_valid = incoming in INCOMING_MODES
     report = {"mode": "read_only", "checked_at_utc": datetime.now(timezone.utc).isoformat(),
               "production_ready": False, "messages_sent": 0, "notion_writes": 0,
               "updates_polled_or_acknowledged": False, "webhook_changed": False,
@@ -343,6 +356,8 @@ def check_main(env=None):
                   "telegram_token_present": bool(env.get("TG_TOKEN")),
                   "notion_token_present": bool(env.get("NOTION_TOKEN")),
                   "chat_id_numeric": bool(re.fullmatch(r"-?[1-9]\d*", env.get("TG_CHAT_ID", "").strip())),
+                  "incoming_mode": incoming if mode_valid else "invalid",
+                  "incoming_mode_valid": mode_valid,
               }, "checks": {}}
     client = ReadOnlyClient(env.get("TG_TOKEN", ""), env.get("NOTION_TOKEN", ""))
     checks = report["checks"]
@@ -384,15 +399,24 @@ def check_main(env=None):
         except Exception as error:
             checks[label] = check_error(error)
     passed = all(check.get("ok") is True for check in checks.values())
-    webhook_present = checks["telegram_webhook"].get("webhook_present")
+    webhook_found = checks["telegram_webhook"].get("webhook_present")
     report["read_checks_passed"] = passed
-    report["polling_blocked_by_webhook"] = webhook_present if webhook_present is not None else "unknown"
+    report["polling_blocked_by_webhook"] = webhook_found if webhook_found is not None else "unknown"
+    compatible = mode_valid and webhook_found is not None and (
+        (incoming == "polling" and not webhook_found)
+        or (incoming == "external_webhook" and webhook_found))
+    report["selected_mode_ready"] = passed and report["configuration"]["chat_id_numeric"] and compatible
+    report["local_incoming_processing"] = "none" if incoming == "external_webhook" else "polling" if mode_valid else "invalid"
     report["unverified"] = ["single_consumer_and_sender", "target_chat_access", "delivery",
                             "notion_write_permission", "notion_workspace_capacity"]
-    if not passed or not report["configuration"]["chat_id_numeric"]:
+    if incoming == "external_webhook":
+        report["unverified"].append("external_webhook_owner_and_delivery")
+    if not passed or not report["configuration"]["chat_id_numeric"] or not mode_valid:
         report["status"], exit_code = "read_checks_failed", 1
-    elif webhook_present:
+    elif incoming == "polling" and webhook_found:
         report["status"], exit_code = "read_checks_passed_polling_blocked", 3
+    elif incoming == "external_webhook" and not webhook_found:
+        report["status"], exit_code = "read_checks_passed_external_webhook_missing", 3
     else:
         report["status"], exit_code = "read_checks_passed", 0
     print(json.dumps(report, ensure_ascii=False, sort_keys=True))
@@ -411,14 +435,26 @@ def main(env=None):
     if not env.get("TG_TOKEN") or not env.get("NOTION_TOKEN"):
         print("relay disabled: required credentials are missing", file=sys.stderr)
         return 2
+    incoming = env.get("RELAY_INCOMING_MODE", "polling").strip().lower()
+    if incoming not in INCOMING_MODES:
+        print("relay disabled: RELAY_INCOMING_MODE must be polling or external_webhook", file=sys.stderr)
+        return 2
     try:
         client = Client(env["TG_TOKEN"], env["NOTION_TOKEN"])
-        got = pull(client, int(raw_chat))
+        if incoming == "polling":
+            got = pull(client, int(raw_chat))
+        else:
+            if not webhook_present(client):
+                raise RelayError("External webhook mode requires an existing webhook; no polling fallback")
+            got = None  # The external handler owns incoming traffic; no local ingestion claim.
         sent = push(client, int(raw_chat))
     except RelayError as error:
         print("relay failed:", error, file=sys.stderr)
         return 1
-    print("pulled %d, sent %d" % (got, sent))
+    if incoming == "polling":
+        print("incoming=polling, pulled %d, sent %d" % (got, sent))
+    else:
+        print("incoming=external_webhook, local_polling=false, sent %d" % sent)
     return 0
 
 

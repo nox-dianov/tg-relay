@@ -44,6 +44,7 @@ class FakeAPI:
         self.fail_receipt = False
         self.fail_sent_status = False
         self.create_then_timeout = False
+        self.webhook_url = ""
 
     def outgoing(self, text="outgoing"):
         page_id = "out-1"
@@ -63,6 +64,8 @@ class FakeAPI:
 
     def tg(self, method, **params):
         self.events.append(("telegram", method, copy.deepcopy(params)))
+        if method == "getWebhookInfo":
+            return {"url": self.webhook_url}
         if method == "getUpdates":
             if self.fail_poll:
                 raise relay.RelayError("Telegram getUpdates: HTTP 409")
@@ -148,6 +151,74 @@ class RelayTests(unittest.TestCase):
         self.assertNotIn("sent", output.getvalue())
         self.assertEqual(api.send_calls, 0)
         self.assertFalse(any(event[0] == "notion" for event in api.events))
+
+    def enabled_env(self, mode="polling"):
+        return {"RELAY_ENABLED": "true", "RELAY_INCOMING_MODE": mode, "TG_CHAT_ID": str(CHAT),
+                "TG_TOKEN": "fixture-only", "NOTION_TOKEN": "fixture-only"}
+
+    def test_polling_guard_stops_before_getupdates_or_sending_with_webhook(self):
+        api = FakeAPI()
+        api.webhook_url = "https://private.example/existing-handler"
+        api.outgoing()
+        with patch.object(relay, "Client", return_value=api), redirect_stderr(io.StringIO()):
+            self.assertEqual(relay.main(self.enabled_env()), 1)
+        self.assertEqual(api.events, [("telegram", "getWebhookInfo", {})])
+        self.assertEqual(api.send_calls, 0)
+        self.assertEqual(api.webhook_url, "https://private.example/existing-handler")
+
+    def test_direct_pull_also_checks_webhook_before_polling(self):
+        api = FakeAPI()
+        api.webhook_url = "https://private.example/existing-handler"
+        with self.assertRaises(relay.RelayError):
+            relay.pull(api, CHAT)
+        self.assertEqual(api.events, [("telegram", "getWebhookInfo", {})])
+
+    def test_external_webhook_mode_sends_only_and_never_polls_or_imports(self):
+        api = FakeAPI()
+        api.webhook_url = "https://private.example/existing-handler"
+        api.updates = [update(5, 1)]
+        page_id = api.outgoing()
+        output = io.StringIO()
+        with patch.object(relay, "Client", return_value=api), redirect_stdout(output):
+            self.assertEqual(relay.main(self.enabled_env("external_webhook")), 0)
+        self.assertEqual(api.send_calls, 1)
+        self.assertEqual(api.acknowledgments(), [])
+        self.assertFalse(any(e[:2] == ("telegram", "getUpdates") for e in api.events))
+        self.assertFalse(any(e[0] == "notion" and relay.IN_DB in e[2] for e in api.events))
+        self.assertEqual(set(api.pages), {page_id})
+        self.assertIn("local_polling=false", output.getvalue())
+        self.assertNotIn("pulled", output.getvalue())
+
+    def test_external_mode_missing_webhook_has_no_polling_fallback_or_send(self):
+        api = FakeAPI()
+        api.outgoing()
+        with patch.object(relay, "Client", return_value=api), redirect_stderr(io.StringIO()):
+            self.assertEqual(relay.main(self.enabled_env("external_webhook")), 1)
+        self.assertEqual(api.events, [("telegram", "getWebhookInfo", {})])
+        self.assertEqual(api.send_calls, 0)
+
+    def test_invalid_mode_is_rejected_before_client_creation(self):
+        with patch.object(relay, "Client") as factory, redirect_stderr(io.StringIO()):
+            self.assertEqual(relay.main(self.enabled_env("automatic")), 2)
+        factory.assert_not_called()
+
+    def test_external_mode_still_requires_explicit_enable(self):
+        env = self.enabled_env("external_webhook")
+        env.pop("RELAY_ENABLED")
+        with patch.object(relay, "Client") as factory, redirect_stderr(io.StringIO()):
+            self.assertEqual(relay.main(env), 2)
+        factory.assert_not_called()
+
+    def test_polling_mode_without_webhook_keeps_ingress_and_egress(self):
+        api = FakeAPI()
+        api.updates = [update(5, 1)]
+        api.outgoing()
+        output = io.StringIO()
+        with patch.object(relay, "Client", return_value=api), redirect_stdout(output):
+            self.assertEqual(relay.main(self.enabled_env()), 0)
+        self.assertEqual(api.acknowledgments(), [6])
+        self.assertEqual(api.send_calls, 1)
+        self.assertIn("incoming=polling, pulled 1, sent 1", output.getvalue())
 
     def test_allowlist_and_ack_after_durable_write(self):
         api = FakeAPI()

@@ -71,9 +71,39 @@ class ReadCheckTests(unittest.TestCase):
         self.assertEqual(code, 3)
         self.assertTrue(result["read_checks_passed"])
         self.assertTrue(result["polling_blocked_by_webhook"])
+        self.assertFalse(result["selected_mode_ready"])
         self.assertEqual(result["status"], "read_checks_passed_polling_blocked")
         self.assertNotIn(self.webhook, raw)
         self.assertEqual(len(self.calls), 4)
+
+    def test_external_webhook_mode_is_read_ready_without_masking_polling_conflict(self):
+        self.webhook = "https://private.example/existing-handler"
+        code, result, raw = self.run_check(env={**self.env, "RELAY_INCOMING_MODE": "external_webhook"})
+        self.assertEqual(code, 0)
+        self.assertTrue(result["read_checks_passed"])
+        self.assertTrue(result["selected_mode_ready"])
+        self.assertTrue(result["polling_blocked_by_webhook"])
+        self.assertEqual(result["local_incoming_processing"], "none")
+        self.assertFalse(result["production_ready"])
+        self.assertIn("external_webhook_owner_and_delivery", result["unverified"])
+        self.assertNotIn(self.webhook, raw)
+        self.assertEqual(len(self.calls), 4)
+
+    def test_external_mode_without_webhook_is_not_read_ready(self):
+        code, result, _ = self.run_check(env={**self.env, "RELAY_INCOMING_MODE": "external_webhook"})
+        self.assertEqual(code, 3)
+        self.assertTrue(result["read_checks_passed"])
+        self.assertFalse(result["selected_mode_ready"])
+        self.assertEqual(result["status"], "read_checks_passed_external_webhook_missing")
+        self.assertEqual(result["local_incoming_processing"], "none")
+
+    def test_invalid_mode_is_reported_without_echoing_its_value(self):
+        code, result, raw = self.run_check(env={**self.env, "RELAY_INCOMING_MODE": "private-invalid-mode-value"})
+        self.assertEqual(code, 1)
+        self.assertTrue(result["read_checks_passed"])
+        self.assertFalse(result["selected_mode_ready"])
+        self.assertEqual(result["configuration"]["incoming_mode"], "invalid")
+        self.assertNotIn("private-invalid-mode-value", raw)
 
     def test_missing_credentials_do_not_make_requests(self):
         code, result, _ = self.run_check(env={})
